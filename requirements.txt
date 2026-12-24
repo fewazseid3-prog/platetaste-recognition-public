@@ -1,0 +1,5 @@
+requests>=2.31.0
+numpy<2
+paddleocr>=2.7.0.3,<3.0
+paddlepaddle>=2.6.2,<3.0
+ultralytics>=8.3,<9
