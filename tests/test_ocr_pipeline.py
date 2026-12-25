@@ -194,6 +194,38 @@ class PlateOCRTests(unittest.TestCase):
         self.assertTrue(result["words"][0]["is_plate"])
         self.assertIsNotNone(result["plate_crop"])
 
+    def test_rectified_retry_reads_stacked_region_separately_from_serial(self) -> None:
+        crop = np.full((150, 480, 3), 245, dtype=np.uint8)
+        cv2.rectangle(crop, (380, 39), (408, 74), (25, 25, 25), cv2.FILLED)
+        cv2.rectangle(crop, (383, 78), (409, 112), (25, 25, 25), cv2.FILLED)
+
+        for bottom, alternate_serial, expected_plate in (
+            (("R", 0.94), ("B33774", 0.89), "B33774OR"),
+            (("R", 0.35), ("B33774", 0.89), ""),
+            (("R", 0.94), ("B33714", 0.89), ""),
+        ):
+            with self.subTest(bottom=bottom, alternate_serial=alternate_serial):
+                worker = self.worker([])
+                with (
+                    patch.object(worker, "_rectify_text_detection", return_value=crop),
+                    patch.object(
+                        worker.engine,
+                        "ocr",
+                        side_effect=[
+                            [[angled_text_box("BG3374R", 0.88)]],
+                            [[text_box(30, 40, 410, 110, "B337744", 0.92)]],
+                            [[("O", 0.96), bottom, ("B33774", 0.99), alternate_serial]],
+                        ],
+                    ) as ocr,
+                ):
+                    result = worker._read_plate(image_bytes(300, 300))
+
+                self.assertEqual(ocr.call_args.kwargs, {"det": False, "cls": False})
+                self.assertEqual(result["plate_text"], expected_plate)
+                self.assertEqual(result["words"][0]["is_plate"], bool(expected_plate))
+                self.assertIsNotNone(result["plate_crop"])
+
+    @patch.dict(app.os.environ, {"PLATE_VISION_ENABLED": "true"})
     def test_unreadable_plate_shaped_text_crop_reaches_qwen_without_guessing(self) -> None:
         worker = self.worker([angled_text_box("083292924", 0.57)])
         with patch("app.requests.post", return_value=FakeOllamaResponse()) as post:
@@ -207,6 +239,7 @@ class PlateOCRTests(unittest.TestCase):
         self.assertEqual(len(images), 2)
         self.assertIn("perspective-corrected", post.call_args.kwargs["json"]["messages"][0]["content"])
 
+    @patch.dict(app.os.environ, {"PLATE_VISION_ENABLED": "true"})
     def test_rectified_ocr_failure_is_reported_while_qwen_continues(self) -> None:
         worker = self.worker([])
         worker.engine = SequenceOCR(
@@ -309,6 +342,28 @@ class PlateOCRTests(unittest.TestCase):
         self.assertGreater(int(banner_pixel[1]), int(banner_pixel[0]) + 40)
         self.assertGreater(int(banner_pixel[1]), int(banner_pixel[2]) + 40)
 
+    def test_paddle_only_analysis_and_status_do_not_contact_ollama(self) -> None:
+        for setting in (None, "false"):
+            with self.subTest(setting=setting), patch.dict(app.os.environ):
+                if setting is None:
+                    app.os.environ.pop("PLATE_VISION_ENABLED", None)
+                else:
+                    app.os.environ["PLATE_VISION_ENABLED"] = setting
+                worker = self.worker([text_box(20, 30, 120, 65, "ABC1234", 0.97)])
+                photo = image_bytes()
+                with patch("app.requests.get") as get, patch("app.requests.post") as post:
+                    result, error = worker._run_analysis(photo)
+                    status = app.check_ollama_status()
+                    with patch.object(app.STORE, "vehicle_match_candidates") as candidates:
+                        self.assertEqual(worker._suggest_vehicle_match(photo, {"direction": "exit"}), "")
+                    candidates.assert_not_called()
+                get.assert_not_called()
+                post.assert_not_called()
+                self.assertEqual(error, "")
+                self.assertEqual(result["plate_text"], "ABC1234")
+                self.assertEqual(result["qwen_match"], "disabled")
+                self.assertFalse(status["enabled"])
+
     def test_reads_qwen_json_from_local_ollama_and_splits_characters(self) -> None:
         worker = self.worker([])
         with patch("app.requests.post", return_value=FakeOllamaResponse()) as post:
@@ -345,6 +400,7 @@ class PlateOCRTests(unittest.TestCase):
         self.assertEqual(result["confidence"], 0.82)
         self.assertEqual(len(post.call_args.kwargs["json"]["messages"][0]["images"]), 2)
 
+    @patch.dict(app.os.environ, {"PLATE_VISION_ENABLED": "true"})
     def test_upload_falls_back_to_full_image_qwen_when_paddle_misses(self) -> None:
         worker = self.worker([])
         with patch("app.requests.post", return_value=FakeOllamaResponse()) as post:
@@ -364,6 +420,7 @@ class PlateOCRTests(unittest.TestCase):
         self.assertEqual(saved["camera"], "Gate Test")
         self.assertTrue((app.IMAGES_DIR / saved["image_file"]).is_file())
 
+    @patch.dict(app.os.environ, {"PLATE_VISION_ENABLED": "true"})
     def test_qwen_uses_full_photo_and_paddle_crop_together(self) -> None:
         worker = self.worker([text_box(20, 30, 120, 65, "ABC1234", 0.97)])
         with patch("app.requests.post", return_value=FakeOllamaResponse()) as post:
@@ -375,6 +432,7 @@ class PlateOCRTests(unittest.TestCase):
         self.assertEqual(len(request["messages"][0]["images"]), 2)
         self.assertIn("full vehicle photo", request["messages"][0]["content"])
 
+    @patch.dict(app.os.environ, {"PLATE_VISION_ENABLED": "true"})
     def test_qwen_still_runs_when_paddleocr_raises(self) -> None:
         worker = self.worker([])
         with patch.object(worker, "_read_plate", side_effect=RuntimeError("OCR engine failed")):

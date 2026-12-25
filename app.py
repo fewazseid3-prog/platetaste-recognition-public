@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Listen to one or more Dahua ANPR cameras, run PaddleOCR + Qwen AI, support photo uploads, and show captures in a browser."""
+"""Show Dahua ANPR captures and photo uploads with PaddleOCR and optional Qwen AI."""
 
 from __future__ import annotations
 
@@ -147,6 +147,10 @@ def env_int(name: str, default: int) -> int:
 def env_bool(name: str, default: bool) -> bool:
     value = env(name, "true" if default else "false").lower()
     return value in {"1", "true", "yes", "on"}
+
+
+def qwen_enabled() -> bool:
+    return env_bool("PLATE_VISION_ENABLED", False)
 
 
 def env_list(name: str, default: str) -> list[str]:
@@ -414,7 +418,7 @@ def normalize_to_jpeg(image_bytes: bytes) -> bytes:
 def check_ollama_status() -> dict[str, Any]:
     chat_url = env("PLATE_VISION_URL", "http://127.0.0.1:11434/api/chat")
     model = env("PLATE_VISION_MODEL", "qwen3.8:27b")
-    enabled = env_bool("PLATE_VISION_ENABLED", True)
+    enabled = qwen_enabled()
     think = env_bool("PLATE_VISION_THINK", False)
     if not enabled:
         return {
@@ -1497,7 +1501,7 @@ class PlateOCRWorker(threading.Thread):
         camera_name: str = "",
         direction: str = "",
     ) -> None:
-        if not self.ocr_enabled and not env_bool("PLATE_VISION_ENABLED", True):
+        if not self.ocr_enabled and not qwen_enabled():
             return
 
         image_hash = hashlib.sha256(image).hexdigest()
@@ -1557,7 +1561,7 @@ class PlateOCRWorker(threading.Thread):
         }
         OCR_QUEUE.put(job, timeout=10)
         if not done.wait(timeout=timeout):
-            raise TimeoutError("Timed out waiting for PaddleOCR / Qwen AI analysis.")
+            raise TimeoutError("Timed out waiting for photo analysis.")
         if "error" in holder:
             raise holder["error"]
         return holder["result"]
@@ -1809,7 +1813,7 @@ class PlateOCRWorker(threading.Thread):
             and not detector_errors
             and not eligible
         )
-        if env_bool("PLATE_VISION_ENABLED", True) and not zone_rejected:
+        if qwen_enabled() and not zone_rejected:
             set_ocr_status("checking", "Checking the full vehicle photo and PaddleOCR crop with local Qwen AI...")
             try:
                 qwen_result = self._read_with_qwen(
@@ -2019,7 +2023,7 @@ class PlateOCRWorker(threading.Thread):
     def run(self) -> None:
         if self.ocr_enabled:
             set_ocr_status("waiting", "Waiting for a camera snapshot or uploaded photo.")
-        elif env_bool("PLATE_VISION_ENABLED", True):
+        elif qwen_enabled():
             set_ocr_status("waiting", "PaddleOCR disabled; Qwen AI ready for uploaded photos.")
         else:
             set_ocr_status("disabled", "Photo OCR and Qwen AI are disabled.")
@@ -2037,7 +2041,7 @@ class PlateOCRWorker(threading.Thread):
                 else:
                     self._process_camera_job(job)
             except Exception as error:  # noqa: BLE001 - keep worker alive
-                set_ocr_status("error", f"OCR/Qwen failed: {error}")
+                set_ocr_status("error", f"Photo analysis failed: {error}")
                 if kind == "upload":
                     job["holder"]["error"] = error
                     job["done"].set()
@@ -2063,6 +2067,8 @@ class PlateOCRWorker(threading.Thread):
                 "warning",
                 f"Upload: Paddle read {result['plate_text']}, Qwen read {result['qwen_text']}.",
             )
+        elif result.get("ocr_error"):
+            set_ocr_status("warning", f"Upload: PaddleOCR error ({result['ocr_error']}).")
         elif plate_shown:
             set_ocr_status("ready", f"Upload analyzed: {plate_shown}.")
         else:
@@ -2273,7 +2279,7 @@ class PlateOCRWorker(threading.Thread):
         if (
             capture.get("direction") != "exit"
             or capture.get("vehicle_match_status") == "matched"
-            or not env_bool("PLATE_VISION_ENABLED", True)
+            or not qwen_enabled()
         ):
             return ""
 
@@ -2735,50 +2741,22 @@ class PlateOCRWorker(threading.Thread):
         refinement_error = ""
         if near_miss is not None and near_miss_crop is not None:
             try:
-                refined_results = self.engine.ocr(near_miss_crop, cls=True)
-                for page in refined_results or []:
-                    for item in page or []:
-                        if not isinstance(item, (list, tuple)) or len(item) < 2:
-                            continue
-                        text_score = item[1]
-                        if not isinstance(text_score, (list, tuple)) or len(text_score) < 2:
-                            continue
-                        text, score = text_score[0], text_score[1]
-                        if not isinstance(text, str):
-                            continue
-                        try:
-                            confidence = float(score)
-                        except (TypeError, ValueError):
-                            continue
-                        refined_eth = parse_ethiopian_plate(text)
-                        if confidence < 0.6 or not refined_eth["is_valid_ethiopian"]:
-                            continue
-                        near_miss["text"] = text.strip()
-                        near_miss["confidence"] = round(confidence, 3)
-                        near_miss["is_plate"] = True
-                        near_miss["eth_format"] = refined_eth["format_version"]
-                        near_miss["rank_score"] = round(
-                            score_ocr_candidate(text, confidence),
-                            3,
-                        )
-                        candidates.append(
-                            {
-                                "text": text.strip(),
-                                "confidence": confidence,
-                                "box": near_miss["box"],
-                                "is_plate": True,
-                                "eth_format": refined_eth["format_version"],
-                                "rank_score": round(
-                                    score_ocr_candidate(text, confidence),
-                                    3,
-                                ),
-                                "rectified_crop": near_miss_crop,
-                            }
-                        )
-                        best = candidates[-1]
-                        break
-                    if best is not None:
-                        break
+                refined = self._read_rectified_plate(near_miss_crop)
+                if refined is not None:
+                    text, confidence = refined
+                    near_miss.update(
+                        text=text,
+                        confidence=round(confidence, 3),
+                        is_plate=True,
+                        eth_format=parse_ethiopian_plate(text)["format_version"],
+                        rank_score=round(score_ocr_candidate(text, confidence), 3),
+                    )
+                    best = {
+                        **near_miss,
+                        "confidence": confidence,
+                        "rectified_crop": near_miss_crop,
+                    }
+                    candidates.append(best)
             except Exception as error:  # Keep the original OCR result and surface retry failures.
                 refinement_error = str(error)
         annotated = (
@@ -2936,9 +2914,102 @@ class PlateOCRWorker(threading.Thread):
         if aspect_ratio < 1.8:
             return False
 
-        partial_regional = re.fullmatch(r"[1-5]?[A-Z]\d{4,6}[A-Z]{0,2}", text)
+        partial_regional = re.fullmatch(r"[1-5]?[A-Z]{1,2}\d{4,6}[A-Z]{0,2}", text)
         digit_heavy = len(text) >= 7 and sum(character.isdigit() for character in text) >= 7
         return bool(partial_regional or digit_heavy)
+
+    def _read_rectified_plate(self, crop: Any) -> tuple[str, float] | None:
+        for page in self.engine.ocr(crop, cls=True) or []:
+            for item in page or []:
+                if not isinstance(item, (list, tuple)) or len(item) < 2:
+                    continue
+                reading = item[1]
+                if not isinstance(reading, (list, tuple)) or len(reading) < 2:
+                    continue
+                text, score = reading[:2]
+                if not isinstance(text, str):
+                    continue
+                try:
+                    confidence = float(score)
+                except (TypeError, ValueError):
+                    continue
+                if confidence >= 0.6 and parse_ethiopian_plate(text)["is_valid_ethiopian"]:
+                    return text.strip(), confidence
+        return self._read_stacked_regional_plate(crop)
+
+    def _read_stacked_regional_plate(self, crop: Any) -> tuple[str, float] | None:
+        cv2 = self._cv2
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        height, width = gray.shape
+        interior = gray[height // 5 : height * 4 // 5, width // 5 : int(width * 0.85)]
+        threshold, _ = cv2.threshold(interior, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        _, foreground = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY_INV)
+        _, _, components, _ = cv2.connectedComponentsWithStats(foreground)
+
+        # Region letters occupy the right edge and stand at about half the
+        # height of the horizontal serial characters.
+        glyphs = [
+            (x, y, w, h)
+            for x, y, w, h, area in components[1:]
+            if 0.72 * width <= x < 0.91 * width
+            and 0.16 * height <= y <= 0.75 * height
+            and 0.15 * height <= h <= 0.38 * height
+            and 0.4 * h <= w <= 1.1 * h
+            and area >= 0.25 * w * h
+        ]
+        pairs = [
+            (upper, lower)
+            for upper in glyphs
+            for lower in glyphs
+            if upper[1] + upper[3] / 2 < height / 2 < lower[1] + lower[3] / 2
+            and 0 <= lower[1] - upper[1] - upper[3] <= 0.12 * height
+            and abs(upper[0] + upper[2] / 2 - lower[0] - lower[2] / 2)
+            <= min(upper[2], lower[2]) / 2
+        ]
+        if len(pairs) != 1:
+            return None
+        upper, lower = pairs[0]
+
+        def recognition_crop(patch: Any, horizontal: int, vertical: int) -> Any:
+            padded = cv2.copyMakeBorder(
+                patch, vertical, vertical, horizontal, horizontal, cv2.BORDER_CONSTANT, value=255,
+            )
+            return cv2.cvtColor(padded, cv2.COLOR_GRAY2BGR)
+
+        letters = []
+        for x, y, w, h in (upper, lower):
+            letter = cv2.resize(
+                gray[y : y + h, x : x + w], (round(w * 45 / h), 45), interpolation=cv2.INTER_CUBIC,
+            )
+            letters.append(recognition_crop(letter, 14, 9))
+
+        serial_right = min(upper[0], lower[0]) - max(4, round(width * 0.007))
+        serial_gray = gray[int(height * 0.26) : int(height * 0.76), int(width * 0.30) : serial_right]
+        _, serial_binary = cv2.threshold(serial_gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        patches = [*letters, recognition_crop(serial_gray, 18, 12), recognition_crop(serial_binary, 18, 12)]
+        pages = self.engine.ocr(patches, det=False, cls=False)
+        if not pages or len(pages[0]) != len(patches):
+            return None
+        (top, top_score), (bottom, bottom_score), *serials = pages[0]
+        if min(top_score, bottom_score) < 0.7 or len(top) != 1 or len(bottom) != 1:
+            return None
+        region = (top + bottom).upper()
+        if not re.fullmatch(r"[A-Z]{2}", region) or not normalize_region_code(region):
+            return None
+
+        valid_serials = {
+            text.upper()
+            for text, confidence in serials
+            if confidence >= 0.78 and re.fullmatch(r"[A-Z]\d{5,6}", text.upper())
+        }
+        if len(valid_serials) != 1:
+            return None
+        serial = valid_serials.pop()
+        full_plate = serial + region
+        if parse_ethiopian_plate(full_plate)["format_version"] != "regional_standard":
+            return None
+        serial_score = max(confidence for text, confidence in serials if text.upper() == serial)
+        return full_plate, min(top_score, bottom_score, serial_score)
 
     def _rectify_text_detection(self, image: Any, polygon: list[list[int]]) -> Any:
         points = self._numpy.asarray(polygon, dtype=self._numpy.float32)
@@ -3600,7 +3671,7 @@ PAGE_HTML = """<!DOCTYPE html>
     .live-viewport { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #020617; display: flex; align-items: center; justify-content: center; overflow: hidden; }
     .live-viewport img { width: 100%; height: 100%; object-fit: contain; display: block; }
     .live-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; background: rgba(2, 6, 23, 0.84); color: #cbd5e1; font-size: 13px; text-align: center; padding: 14px; }
-    .live-overlay[hidden] { display: none; }
+    .live-overlay[hidden], #btn-test-qwen[hidden] { display: none; }
     .live-foot { padding: 8px 10px; background: #1e293b; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
     .live-foot .live-msg { font-size: 11px; color: #94a3b8; flex: 1; min-width: 120px; }
     .live-foot button { background: #334155; color: white; }
@@ -3660,7 +3731,7 @@ PAGE_HTML = """<!DOCTYPE html>
   <header>
     <div>
       <h1>ANPR captures</h1>
-      <p>Multi-camera Dahua listener, PaddleOCR, Qwen AI &amp; photo upload</p>
+      <p>Multi-camera Dahua listener and photo recognition</p>
     </div>
     <div class="header-actions">
       <button type="button" id="btn-plate-guide" class="secondary">Plate Guide (ET)</button>
@@ -3708,8 +3779,8 @@ PAGE_HTML = """<!DOCTYPE html>
 
       <section class="panel">
         <div class="panel-head">
-          <h2>Upload Photo (PaddleOCR + Qwen AI)</h2>
-          <button type="button" id="btn-test-qwen" class="sm secondary">Check Qwen AI</button>
+          <h2>Upload Photo</h2>
+          <button type="button" id="btn-test-qwen" class="sm secondary" hidden>Check Qwen AI</button>
         </div>
         <div id="upload-drop" class="upload-drop">
           <div style="font-weight:600; font-size:13px; margin-bottom:4px;">Drop vehicle / plate photo(s) here or click to choose</div>
@@ -3981,7 +4052,7 @@ PAGE_HTML = """<!DOCTYPE html>
             const btn = ev.currentTarget;
             btn.disabled = true;
             btn.textContent = "Reading...";
-            msg.textContent = "Capturing frame & analyzing with PaddleOCR + Qwen AI...";
+            msg.textContent = "Capturing and analyzing frame...";
             try {
               const res = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}/capture`, { method: "POST" });
               const data = await res.json();
@@ -4106,9 +4177,10 @@ PAGE_HTML = """<!DOCTYPE html>
     function renderQwenStatus(qwen) {
       const el = document.getElementById("qwen-status");
       if (!qwen) return;
+      document.getElementById("btn-test-qwen").hidden = !qwen.enabled;
       if (!qwen.enabled) {
         el.className = "status";
-        el.textContent = "Qwen AI: disabled";
+        el.textContent = "Qwen AI: off";
       } else if (qwen.available) {
         el.className = "status ok";
         el.textContent = `Qwen AI: ready (${qwen.model})`;
@@ -4205,8 +4277,6 @@ PAGE_HTML = """<!DOCTYPE html>
               ? `<span class="ocr-warning">Qwen AI could not verify the plate</span>`
               : item.qwen_match === "vehicle_outside_zone"
                 ? `<span class="ocr-warning">Qwen AI skipped: no vehicle in configured zone</span>`
-              : item.qwen_match === "disabled"
-                ? `<span class="ocr-warning">Qwen AI disabled; combined analysis unavailable</span>`
               : "";
         const vehicleMatchDetails = item.vehicle_match_status === "matched"
           ? `<span class="ocr-ok">${item.vehicle_match_method === "exact_plate" ? "Linked by exact plate" : "Manually confirmed photo match"}</span><span class="ocr-details">${escapeHtml(item.vehicle_match_peer_camera || "Gate")} · ${escapeHtml(item.vehicle_match_peer_at || "")}</span>${item.vehicle_match_peer_image ? `<button type="button" class="thumb-btn" data-plate="Matched vehicle photo" data-time="${escapeHtml(item.vehicle_match_peer_at || "")}" aria-label="View matched vehicle photo"><img class="thumb" src="/images/${encodeURIComponent(item.vehicle_match_peer_image)}" alt="Matched vehicle at ${escapeHtml(item.vehicle_match_peer_camera || "other gate")}"></button>` : ""}`
@@ -4557,11 +4627,12 @@ PAGE_HTML = """<!DOCTYPE html>
             summaries.push(`<div><strong>${escapeHtml(file.name)}</strong>: Error — ${escapeHtml(data.error || "failed")}</div>`);
           } else {
             const c = data.capture || {};
-            if (c.qwen_match === "different" || c.qwen_match === "unavailable") hasWarn = true;
+            if (c.ocr_error || c.qwen_match === "different" || c.qwen_match === "unavailable") hasWarn = true;
             summaries.push(
               `<div><strong>${escapeHtml(file.name)}</strong> → Plate: <strong>${escapeHtml(c.plate_number || "UNKNOWN")}</strong>` +
               `${c.ocr_text ? ` · OCR: ${escapeHtml(c.ocr_text)} (${escapeHtml(c.ocr_confidence || "-")})` : ""}` +
-              `${c.qwen_text ? ` · Qwen AI: ${escapeHtml(c.qwen_text)}` : (c.qwen_match ? ` · Qwen: ${escapeHtml(c.qwen_match)}` : "")}` +
+              `${c.ocr_error ? ` · PaddleOCR error: ${escapeHtml(c.ocr_error)}` : ""}` +
+              `${c.qwen_text ? ` · Qwen AI: ${escapeHtml(c.qwen_text)}` : (c.qwen_match && c.qwen_match !== "disabled" ? ` · Qwen: ${escapeHtml(c.qwen_match)}` : "")}` +
               `</div>`
             );
           }
@@ -4763,7 +4834,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             payload["connected_count"] = sum(1 for c in cameras if c.get("enabled") and c.get("connected"))
             payload["enabled_count"] = sum(1 for c in cameras if c.get("enabled"))
             payload["total_count"] = len(cameras)
-            payload["qwen_enabled"] = env_bool("PLATE_VISION_ENABLED", True)
+            payload["qwen_enabled"] = qwen_enabled()
             payload["qwen_model"] = env("PLATE_VISION_MODEL", "qwen3.8:27b")
             self._send_json(payload)
             return
@@ -4946,7 +5017,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 elif name == "mode":
                     mode = part.get_content().strip() or "both"
                     if mode != "both":
-                        raise ValueError("Uploads always run PaddleOCR and Qwen together.")
+                        raise ValueError("Unsupported upload mode. The server uses its configured recognition engines.")
             if not image_bytes:
                 raise ValueError("No image file found in the multipart upload.")
             return image_bytes, camera_label
@@ -4956,7 +5027,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object.")
         mode = str(payload.get("mode") or "both").strip()
         if mode != "both":
-            raise ValueError("Uploads always run PaddleOCR and Qwen together.")
+            raise ValueError("Unsupported upload mode. The server uses its configured recognition engines.")
         encoded = payload.get("image_base64")
         if not isinstance(encoded, str) or not encoded.strip():
             raise ValueError("image_base64 is required.")
@@ -5053,8 +5124,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     set_ocr_status("ready", "Camera photo saved and linked to its entry by plate.")
                 elif capture.get("vehicle_match_method") == "qwen_visual":
                     set_ocr_status("warning", "Possible entry-photo match found; compare and confirm manually.")
-                else:
-                    set_ocr_status("ready", "Camera photo analyzed with PaddleOCR and local Qwen.")
+                elif result.get("ocr_error"):
+                    set_ocr_status("warning", f"Camera photo saved. PaddleOCR error ({result['ocr_error']}).")
+                elif result.get("qwen_match") != "unavailable":
+                    set_ocr_status("ready", "Camera photo analyzed and saved.")
             self._send_json({"ok": True, "capture": capture})
         except TimeoutError as error:
             self._send_json({"error": str(error)}, status=504)
@@ -5199,7 +5272,7 @@ def main() -> None:
 
     global OCR_WORKER, CAMERA_MANAGER
     ocr_enabled = env_bool("PLATE_OCR_ENABLED", True)
-    vision_enabled = env_bool("PLATE_VISION_ENABLED", True)
+    vision_enabled = qwen_enabled()
     OCR_WORKER = PlateOCRWorker(
         dedupe_seconds=env_int("ANPR_DEDUPE_SECONDS", 15),
         ocr_enabled=ocr_enabled,
